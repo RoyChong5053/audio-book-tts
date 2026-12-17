@@ -21,14 +21,22 @@ object TtsClient {
      */
     class Canceller {
         @Volatile private var conn: HttpURLConnection? = null
+        @Volatile private var cancelled = false
 
         internal fun attach(c: HttpURLConnection?) {
+            if (cancelled) {
+                runCatching { c?.disconnect() }
+                return
+            }
             conn = c
         }
 
         fun cancel() {
+            cancelled = true
             runCatching { conn?.disconnect() }
         }
+
+        val isCancelled: Boolean get() = cancelled
     }
 
     /** 每次读多大一块。8KB ≈ 0.17 秒 24kHz 单声道 PCM，块的大小只影响喂数粒度。 */
@@ -92,6 +100,7 @@ object TtsClient {
                     keep
                 }
             } catch (e: IOException) {
+                if (canceller.isCancelled) throw e
                 if (attempt >= 1 || delivered > 0 || !Http.isTransportError(e)) throw e
                 attempt++
             }

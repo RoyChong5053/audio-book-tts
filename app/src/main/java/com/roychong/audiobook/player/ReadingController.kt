@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import com.roychong.audiobook.AppSettings
 import com.roychong.audiobook.book.Book
 import com.roychong.audiobook.book.BookStore
@@ -18,6 +19,8 @@ import com.roychong.audiobook.tts.BookAudioStore
 import com.roychong.audiobook.tts.TtsClient
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -71,6 +74,10 @@ class ReadingController(context: Context) {
     private val player = AudioPlayer(app)
     private val audio = BookAudioStore(app)
     private val loader = Executors.newSingleThreadExecutor()
+    /** 给在途 TTS 请求做超时兜底（慢设备上取消后换一个 channel 重试）。 */
+    private val watchdog = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "tts-watchdog").apply { isDaemon = true }
+    }
 
     @Volatile private var book: Book? = null
     @Volatile private var chunks: List<SpeechChunk> = emptyList()
@@ -313,6 +320,7 @@ class ReadingController(context: Context) {
         cancelCurrentSession()
         abandonFocus()
         loader.shutdownNow()
+        watchdog.shutdownNow()
         sleepRunnable?.let { main.removeCallbacks(it) }
     }
 
@@ -495,18 +503,22 @@ class ReadingController(context: Context) {
         publish()
         notifyHighlight()
         onActiveChanged?.invoke(true)
-        s.prefetchThread = Thread({ prefetchLoop(s) }, "chunk-prefetch").also { it.start() }
+        s.prefetchThreads = (0 until PREFETCH_THREADS).map { i ->
+            Thread({ prefetchWorker(s) }, "chunk-prefetch-$i")
+        }
         s.feedThread = Thread({ feedLoop(s) }, "chunk-feeder").also { it.start() }
+        s.prefetchThreads.forEach { it.start() }
     }
 
     private fun cancelCurrentSession() {
         val s = currentSession ?: return
         currentSession = null
         s.cancelled = true
-        s.canceller?.cancel()
-        s.canceller = null
+        val pending = synchronized(s.cancellers) { s.cancellers.toList() }
+        pending.forEach { it.cancel() }
+        synchronized(s.cancellers) { s.cancellers.clear() }
         synchronized(s.lock) { s.lock.notifyAll() }
-        s.prefetchThread?.interrupt()
+        s.prefetchThreads.forEach { it.interrupt() }
         s.feedThread?.interrupt()
         s.speaker?.cancel()
         player.stop()
@@ -546,18 +558,20 @@ class ReadingController(context: Context) {
         @Volatile var feedIndex = startChunk
         @Volatile var curChunk = startChunk
         @Volatile var curFraction = startFraction
+        @Volatile var nextFetch = startChunk
         @Volatile var bufferAheadMs = 0L
         @Volatile var error: String? = null
         @Volatile var preloadReady = false
         @Volatile var cancelled = false
+        val completed = HashSet<Int>()
         val durations = HashMap<Int, Long>()
         val baseFractions = HashMap<Int, Float>()
-        @Volatile var canceller: TtsClient.Canceller? = null
+        val cancellers = java.util.Collections.synchronizedSet(HashSet<TtsClient.Canceller>())
         @Volatile var speaker: AudioPlayer.Speaker? = null
         @Volatile var speakerRate = 0
         @Volatile var archive: BookAudioStore.SessionArchive? = null
         @Volatile var archiveModel = ""
-        @Volatile var prefetchThread: Thread? = null
+        @Volatile var prefetchThreads: List<Thread> = emptyList()
         @Volatile var feedThread: Thread? = null
     }
 
@@ -567,29 +581,21 @@ class ReadingController(context: Context) {
     private fun targetPreloadMs(): Long =
         settings.preloadMinutes().coerceIn(1, 60) * 60_000L
 
-    private fun prefetchLoop(s: Session) {
+    private fun prefetchWorker(s: Session) {
         try {
             while (isCurrent(s)) {
-                val idx = s.synthIndex
-                if (idx >= chunks.size) {
-                    synchronized(s.lock) { s.lock.notifyAll() }
-                    return
-                }
-                if (idx > s.startChunk) {
-                    val wait = synchronized(s.lock) {
-                        while (isCurrent(s) && s.bufferAheadMs >= targetPreloadMs() && s.bufferAheadMs > 0) {
-                            s.lock.wait(400)
-                        }
-                        !isCurrent(s)
-                    }
-                    if (wait) return
-                }
-                val chunk = chunks[idx]
-                val entry = fetchChunk(s, idx, chunk) ?: return
+                val idx = nextFetchIndex(s)
+                if (idx < 0) return
+                val chunk = chunks.getOrNull(idx) ?: return
+                val entry = fetchChunkWithRetry(s, idx, chunk) ?: return
                 synchronized(s.lock) {
+                    if (!isCurrent(s)) return
                     s.durations[idx] = entry.info.durationMs.takeIf { it > 0 }
                         ?: estimateChunkMs(chunk)
-                    s.synthIndex = idx + 1
+                    s.completed.add(idx)
+                    while (s.completed.remove(s.synthIndex)) {
+                        s.synthIndex += 1
+                    }
                     s.bufferAheadMs = computeBuffer(s)
                     s.lock.notifyAll()
                 }
@@ -598,6 +604,97 @@ class ReadingController(context: Context) {
         } catch (e: Exception) {
             if (isCurrent(s)) fail(s, e.message ?: e.javaClass.simpleName)
         }
+    }
+
+    /** 领下一个要合成的块；-1 表示已经领完或会话结束。 */
+    private fun nextFetchIndex(s: Session): Int {
+        synchronized(s.lock) {
+            while (isCurrent(s) && s.error == null) {
+                if (s.nextFetch >= chunks.size) return -1
+                // 已连续就绪的缓冲 + 领出去还没回来的块，合起来不超过预读目标。
+                if (s.nextFetch > s.startChunk && plannedBufferMs(s) >= targetPreloadMs()) {
+                    s.lock.wait(400)
+                    continue
+                }
+                val next = s.nextFetch
+                s.nextFetch = next + 1
+                return next
+            }
+            return -1
+        }
+    }
+
+    private fun plannedBufferMs(s: Session): Long {
+        var ms = s.bufferAheadMs
+        for (i in s.synthIndex until s.nextFetch) {
+            ms += s.durations[i] ?: chunks.getOrNull(i)?.let { estimateChunkMs(it) } ?: 0L
+        }
+        return ms
+    }
+
+    private fun fetchChunkWithRetry(s: Session, idx: Int, chunk: SpeechChunk): BookAudioStore.Entry? {
+        val chars = (chunk.endChar - chunk.startChar).coerceAtLeast(1)
+        // 快设备 80 字通常 6~20s；逼近播放位置（即将被消费）的块用较紧的时限，
+        // 超过就取消换一个 channel 重试，避免整条流水线被单个慢块拖停。
+        // 离播放还远的块放宽时限，让中速设备也能正常完成、贡献算力。
+        val urgentMs = (HEDGE_URGENT_BASE_MS + chars * HEDGE_URGENT_PER_CHAR_MS)
+            .coerceIn(HEDGE_URGENT_BASE_MS, HEDGE_MAX_MS)
+        val relaxedMs = (HEDGE_RELAXED_BASE_MS + chars * HEDGE_RELAXED_PER_CHAR_MS)
+            .coerceIn(HEDGE_RELAXED_BASE_MS, HEDGE_MAX_MS)
+        var lastError: Exception? = null
+        for (attempt in 0 until CHUNK_MAX_ATTEMPTS) {
+            if (!isCurrent(s)) return null
+            val canceller = TtsClient.Canceller()
+            synchronized(s.cancellers) { s.cancellers.add(canceller) }
+            var elapsedMs = 0L
+            var limitMs = urgentMs
+            var cancelLogged = false
+            val done = AtomicBoolean(false)
+            val timer = watchdog.scheduleAtFixedRate({
+                if (!done.get()) {
+                    elapsedMs += HEDGE_TICK_MS
+                    val urgent = idx <= s.synthIndex + 1
+                    limitMs = if (urgent) urgentMs else relaxedMs
+                    if (elapsedMs >= limitMs && !cancelLogged) {
+                        cancelLogged = true
+                        if (isCurrent(s)) {
+                            Log.w(
+                                TAG,
+                                "chunk ${chunk.chapterIndex}/${chunk.indexInChapter} idx=$idx exceeded ${limitMs}ms " +
+                                    "(${if (urgent) "urgent" else "relaxed"}, attempt ${attempt + 1}), cancel and retry",
+                            )
+                        }
+                        canceller.cancel()
+                    }
+                }
+            }, HEDGE_TICK_MS, HEDGE_TICK_MS, TimeUnit.MILLISECONDS)
+            try {
+                val entry = fetchChunk(s, chunk, canceller)
+                done.set(true)
+                timer.cancel(false)
+                return entry
+            } catch (e: Exception) {
+                done.set(true)
+                timer.cancel(false)
+                if (!isCurrent(s)) return null
+                Log.w(
+                    TAG,
+                    "chunk ${chunk.chapterIndex}/${chunk.indexInChapter} attempt ${attempt + 1} failed: " +
+                        (e.message ?: e.javaClass.simpleName),
+                )
+                lastError = e
+                if (attempt + 1 < CHUNK_MAX_ATTEMPTS) {
+                    try {
+                        Thread.sleep(RETRY_BACKOFF_MS)
+                    } catch (_: InterruptedException) {
+                        return null
+                    }
+                }
+            } finally {
+                synchronized(s.cancellers) { s.cancellers.remove(canceller) }
+            }
+        }
+        throw lastError ?: IllegalStateException("TTS 合成失败")
     }
 
     private fun feedLoop(s: Session) {
@@ -632,9 +729,9 @@ class ReadingController(context: Context) {
             }
 
             while (isCurrent(s)) {
-                // 最多只把当前播放块之后的 1 块推进播放通道，避免大块把内存撑爆。
+                // 播放通道最多提前垫几块（同时限制总时长），既吸收抖动又不把大块撑爆内存。
                 synchronized(s.lock) {
-                    while (isCurrent(s) && s.feedIndex - s.curChunk >= 2) {
+                    while (isCurrent(s) && fedAheadFull(s)) {
                         s.lock.wait(300)
                     }
                 }
@@ -686,7 +783,21 @@ class ReadingController(context: Context) {
         }
     }
 
-    private fun fetchChunk(s: Session, idx: Int, chunk: SpeechChunk): BookAudioStore.Entry? {
+    /** 当前块之后已经推进播放通道的块是否已经够深（需持有 s.lock）。 */
+    private fun fedAheadFull(s: Session): Boolean {
+        if (s.feedIndex - s.curChunk >= MAX_FEED_AHEAD_CHUNKS) return true
+        var ms = 0L
+        for (i in (s.curChunk + 1) until s.feedIndex) {
+            ms += s.durations[i] ?: chunks.getOrNull(i)?.let { estimateChunkMs(it) } ?: 0L
+        }
+        return ms >= MAX_FEED_AHEAD_MS
+    }
+
+    private fun fetchChunk(
+        s: Session,
+        chunk: SpeechChunk,
+        canceller: TtsClient.Canceller,
+    ): BookAudioStore.Entry? {
         val b = book ?: return null
         val text = chunk.text(b).trim()
         if (text.isEmpty()) return BookAudioStore.Entry(
@@ -698,41 +809,35 @@ class ReadingController(context: Context) {
         val key = audio.chunkKey(cfg.baseUrl, cfg.model, cfg.voice, text)
         audio.get(s.bookId, key)?.let { return it }
         if (!isCurrent(s)) return null
-        val canceller = TtsClient.Canceller()
-        s.canceller = canceller
-        try {
-            val out = TtsClient.synthesize(
-                base = cfg.baseUrl,
-                key = cfg.apiKey,
-                model = cfg.model,
-                voice = cfg.voice,
-                text = text,
-                speed = cfg.speed,
-                readTimeoutMs = timeoutFor(cfg.timeoutSec, text.length),
-                canceller = canceller,
-            )
-            if (!isCurrent(s)) return null
-            val info = AudioMeta.inspect(out.contentType, out.bytes)
-            audio.put(
-                s.bookId, key, out.contentType, out.bytes,
-                BookAudioStore.ChunkMeta(
-                    contentType = out.contentType,
-                    durationMs = info.durationMs,
-                    sampleRate = info.sampleRate,
-                    channels = info.channels,
-                    bits = info.bits,
-                    pcm = info.pcm,
-                    chapterIndex = chunk.chapterIndex,
-                    indexInChapter = chunk.indexInChapter,
-                    startChar = chunk.startChar,
-                    endChar = chunk.endChar,
-                ),
-            )
-            return audio.get(s.bookId, key)
-                ?: BookAudioStore.Entry(out.contentType, out.bytes, info)
-        } finally {
-            s.canceller = null
-        }
+        val out = TtsClient.synthesize(
+            base = cfg.baseUrl,
+            key = cfg.apiKey,
+            model = cfg.model,
+            voice = cfg.voice,
+            text = text,
+            speed = cfg.speed,
+            readTimeoutMs = timeoutFor(cfg.timeoutSec, text.length),
+            canceller = canceller,
+        )
+        if (!isCurrent(s)) return null
+        val info = AudioMeta.inspect(out.contentType, out.bytes)
+        audio.put(
+            s.bookId, key, out.contentType, out.bytes,
+            BookAudioStore.ChunkMeta(
+                contentType = out.contentType,
+                durationMs = info.durationMs,
+                sampleRate = info.sampleRate,
+                channels = info.channels,
+                bits = info.bits,
+                pcm = info.pcm,
+                chapterIndex = chunk.chapterIndex,
+                indexInChapter = chunk.indexInChapter,
+                startChar = chunk.startChar,
+                endChar = chunk.endChar,
+            ),
+        )
+        return audio.get(s.bookId, key)
+            ?: BookAudioStore.Entry(out.contentType, out.bytes, info)
     }
 
     private fun getCached(s: Session, idx: Int, chunk: SpeechChunk): BookAudioStore.Entry? {
@@ -1042,7 +1147,32 @@ class ReadingController(context: Context) {
     }
 
     companion object {
+        private const val TAG = "ReadingController"
+
         /** 开口前至少缓冲这么多；预取目标在后台继续跑。 */
         private const val INITIAL_PRELOAD_MS = 20_000L
+
+        /** 并行预取线程数：多个请求同时走 one-api，单块慢不再堵住后面所有块。 */
+        private const val PREFETCH_THREADS = 2
+
+        /** 单个块最多尝试几次（慢请求被 watchdog 取消后会换 channel 重试）。 */
+        private const val CHUNK_MAX_ATTEMPTS = 3
+
+        /**
+         * 单次请求的兜底时限：超过后才取消换 channel 重试，避免真正卡死的请求
+         * 拖住整条流水线；平时正常（含 fast channel 上短暂排队）的请求远低于它。
+         * 80 字 urgent 约 69s / relaxed 约 118s。
+         */
+        private const val HEDGE_URGENT_BASE_MS = 45_000L
+        private const val HEDGE_URGENT_PER_CHAR_MS = 300L
+        private const val HEDGE_RELAXED_BASE_MS = 90_000L
+        private const val HEDGE_RELAXED_PER_CHAR_MS = 350L
+        private const val HEDGE_MAX_MS = 600_000L
+        private const val HEDGE_TICK_MS = 1_000L
+        private const val RETRY_BACKOFF_MS = 600L
+
+        /** 播放通道最多提前垫几块 / 多少毫秒音频（当前块之外）。 */
+        private const val MAX_FEED_AHEAD_CHUNKS = 4
+        private const val MAX_FEED_AHEAD_MS = 45_000L
     }
 }
