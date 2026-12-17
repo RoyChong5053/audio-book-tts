@@ -1,5 +1,6 @@
 package com.roychong.audiobook
 
+import android.animation.ObjectAnimator
 import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
@@ -19,6 +20,7 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -56,7 +58,11 @@ class ReaderActivity : AppCompatActivity(), ReadingController.Listener {
     private lateinit var progressText: TextView
     private lateinit var statusText: TextView
     private lateinit var overlayPreload: View
+    private lateinit var overlayContent: View
     private lateinit var tvPreload: TextView
+    private lateinit var btnCancelPreload: TextView
+    private var statusBreath: ObjectAnimator? = null
+    private var overlayBreath: ObjectAnimator? = null
     private lateinit var btnBack: TextView
     private lateinit var btnToc: TextView
     private lateinit var btnBookmark: TextView
@@ -147,7 +153,9 @@ class ReaderActivity : AppCompatActivity(), ReadingController.Listener {
         progressText = findViewById(R.id.tvProgress)
         statusText = findViewById(R.id.tvStatus)
         overlayPreload = findViewById(R.id.overlayPreload)
+        overlayContent = findViewById(R.id.overlayContent)
         tvPreload = findViewById(R.id.tvPreload)
+        btnCancelPreload = findViewById(R.id.btnCancelPreload)
         btnBack = findViewById(R.id.btnBack)
         btnToc = findViewById(R.id.btnToc)
         btnBookmark = findViewById(R.id.btnBookmark)
@@ -160,7 +168,7 @@ class ReaderActivity : AppCompatActivity(), ReadingController.Listener {
         btnToc.setOnClickListener { showToc() }
         btnBookmark.setOnClickListener { showBookmarks() }
         btnMore.setOnClickListener { showMore() }
-        findViewById<TextView>(R.id.btnCancelPreload).setOnClickListener {
+        btnCancelPreload.setOnClickListener {
             controller?.pause()
         }
 
@@ -480,17 +488,36 @@ class ReaderActivity : AppCompatActivity(), ReadingController.Listener {
             lastError = state.error
             toast(getString(R.string.reader_error_fmt, state.error))
         }
-        if (state.preloading) {
-            overlayPreload.visibility = View.VISIBLE
+        val showOverlay = state.preloading || state.buffering
+        overlayPreload.visibility = if (showOverlay) View.VISIBLE else View.GONE
+        if (showOverlay) {
             val buf = formatMs(state.preloadBufferedMs)
             val target = formatMs(max(1L, state.preloadTargetMs))
-            tvPreload.text = getString(R.string.preload_status_fmt, buf, target)
-        } else {
-            overlayPreload.visibility = View.GONE
+            tvPreload.text = if (state.buffering) {
+                val hint = if (state.retrying) {
+                    getString(R.string.buffering_hint_retry)
+                } else {
+                    getString(R.string.buffering_hint_wait)
+                }
+                getString(R.string.buffering_status_fmt, buf, target, hint)
+            } else {
+                getString(R.string.preloading_status_fmt, buf, target)
+            }
+            btnCancelPreload.text = if (state.buffering) {
+                getString(R.string.buffering_btn_pause)
+            } else {
+                getString(R.string.cancel)
+            }
         }
+        val silentPrefetch = !state.playing && !showOverlay && state.prefetching
         statusText.text = when {
             state.error != null -> getString(R.string.reader_error_fmt, state.error)
-            state.buffering -> "缓冲中，正在合成后面的内容…"
+            showOverlay -> ""
+            silentPrefetch -> {
+                val buf = formatMs(state.preloadBufferedMs)
+                val target = formatMs(max(1L, state.preloadTargetMs))
+                getString(R.string.prefetch_status_fmt, buf, target)
+            }
             state.preparing -> "合成中…"
             state.sleepAt > 0 -> {
                 val min = ((state.sleepAt - System.currentTimeMillis()) / 60000L).coerceAtLeast(0) + 1
@@ -500,8 +527,33 @@ class ReaderActivity : AppCompatActivity(), ReadingController.Listener {
         }
         statusText.visibility =
             if (barsVisible && statusText.text.isNotEmpty()) View.VISIBLE else View.GONE
-        statusText.setTextColor(if (state.error != null) theme.hot else theme.dim)
+        statusText.setTextColor(
+            when {
+                state.error != null -> theme.hot
+                showOverlay || silentPrefetch -> theme.accent
+                else -> theme.dim
+            }
+        )
+        // 呼吸灯：预读/缓冲时文字和加载提示缓缓明暗变化，让用户知道后台在算。
+        statusBreath = pulseAlpha(statusText, statusBreath, (silentPrefetch || showOverlay))
+        overlayBreath = pulseAlpha(overlayContent, overlayBreath, showOverlay)
         root.keepScreenOn = state.playing || state.preloading || state.buffering
+    }
+
+    private fun pulseAlpha(view: View, current: ObjectAnimator?, on: Boolean): ObjectAnimator? {
+        if (!on || view.visibility != View.VISIBLE) {
+            current?.cancel()
+            view.alpha = 1f
+            return null
+        }
+        if (current?.isRunning == true) return current
+        val anim = ObjectAnimator.ofFloat(view, View.ALPHA, 1f, 0.35f, 1f).apply {
+            duration = 1800L
+            repeatCount = ObjectAnimator.INFINITE
+            interpolator = AccelerateDecelerateInterpolator()
+        }
+        anim.start()
+        return anim
     }
 
     override fun onHighlight(chapter: Int, sentence: Int, fraction: Float) {

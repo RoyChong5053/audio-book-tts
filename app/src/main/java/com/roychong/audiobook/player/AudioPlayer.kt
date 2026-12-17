@@ -347,6 +347,8 @@ class AudioPlayer(private val context: Context) {
                         }
                         if (!buffering) {
                             buffering = true
+                            // 把进度对齐到真实播放头，之后上层自动暂停/续播时不会重播一截。
+                            report(force = true)
                             onBuffering(true)
                         }
                         try {

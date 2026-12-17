@@ -121,20 +121,30 @@
             android:padding="32dp"
             android:visibility="gone">
 
-            <ProgressBar
-                android:layout_width="44dp"
-                android:layout_height="44dp"
-                android:indeterminateTint="@color/accent" />
-
-            <TextView
-                android:id="@+id/tvPreload"
+            <LinearLayout
+                android:id="@+id/overlayContent"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
-                android:gravity="center"
-                android:lineSpacingExtra="5dp"
-                android:textColor="@color/text_primary"
-                android:textSize="15sp" />
+                android:gravity="center_horizontal"
+                android:orientation="vertical">
+
+                <ProgressBar
+                    android:id="@+id/progressPreload"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:indeterminateTint="@color/accent" />
+
+                <TextView
+                    android:id="@+id/tvPreload"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:gravity="center"
+                    android:lineSpacingExtra="6dp"
+                    android:textColor="@color/text_primary"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <Button
                 android:id="@+id/btnCancelPreload"
@@ -157,7 +167,7 @@
         android:paddingEnd="20dp"
         android:paddingBottom="3dp"
         android:textColor="@color/text_secondary"
-        android:textSize="11sp"
+        android:textSize="12sp"
         android:visibility="gone" />
 
     <LinearLayout
