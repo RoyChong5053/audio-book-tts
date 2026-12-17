@@ -62,6 +62,25 @@ enum class ChunkPreset(val id: String, val label: String, val chars: Int) {
     }
 }
 
+/**
+ * 请求音频格式（OpenAI `/v1/audio/speech` 的 `response_format`）。
+ *
+ * AUTO 不带参数，沿用服务端默认（kokoro/audio.cpp 都是裸 PCM 24 kHz 48 KB/s）。
+ * Opus 32k 只有约 4 KB/s，约为 PCM 的 1/12，客户端解码回 PCM 后仍走连续播放。
+ */
+enum class TtsFormat(val id: String, val label: String, val requestValue: String) {
+    AUTO("auto", "自动（服务端默认，多为 PCM）", ""),
+    OPUS("opus", "Opus 32k（推荐 · 约省 92% 流量）", "opus"),
+    FLAC("flac", "FLAC 无损（约省 50% 流量）", "flac"),
+    MP3("mp3", "MP3（约 64–100kbps）", "mp3"),
+    AAC("aac", "AAC 48k", "aac"),
+    ;
+
+    companion object {
+        fun of(id: String?): TtsFormat = entries.firstOrNull { it.id == id } ?: AUTO
+    }
+}
+
 /** TTS 配置。默认值直接沿用 DeskSpirit 的局域网 audio.cpp。 */
 data class TtsConfig(
     val baseUrl: String = DEFAULT_BASE,
@@ -70,6 +89,7 @@ data class TtsConfig(
     val voice: String = DEFAULT_VOICE,
     val speed: Float = 1.0f,
     val timeoutSec: Int = 120,
+    val format: TtsFormat = TtsFormat.AUTO,
 ) {
     val configured: Boolean get() = baseUrl.isNotBlank() && model.isNotBlank()
 
@@ -211,6 +231,7 @@ class AppSettings(context: Context) {
             voice = p.voice,
             speed = sp.getFloat(K_TTS_SPEED, 1.0f).coerceIn(0.5f, 2.0f),
             timeoutSec = sp.getInt(K_TTS_TIMEOUT, 120).coerceIn(15, 1800),
+            format = TtsFormat.of(sp.getString(K_TTS_FORMAT, null)),
         )
     }
 
@@ -231,6 +252,7 @@ class AppSettings(context: Context) {
     fun saveTtsOptions(c: TtsConfig) = sp.edit()
         .putFloat(K_TTS_SPEED, c.speed.coerceIn(0.5f, 2.0f))
         .putInt(K_TTS_TIMEOUT, c.timeoutSec.coerceIn(15, 1800))
+        .putString(K_TTS_FORMAT, c.format.id)
         .apply()
 
     fun defaultTtsProfile(): TtsProfile = TtsProfile(
@@ -279,6 +301,7 @@ class AppSettings(context: Context) {
         private const val K_TTS_VOICE = "tts_voice"
         private const val K_TTS_SPEED = "tts_speed"
         private const val K_TTS_TIMEOUT = "tts_timeout"
+        private const val K_TTS_FORMAT = "tts_format"
         private const val K_LAST_BOOK = "last_book"
     }
 }

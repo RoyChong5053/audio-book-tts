@@ -75,6 +75,8 @@
     <string name="tts_timeout">合成超时（秒）</string>
     <string name="tts_speed_hint">语速在本机播放时调整，不会改动服务端合成参数；加快时音高可能略有变化。</string>
     <string name="tts_timeout_hint">本地 TTS 较慢时调大；大块会按字数自动放宽超时。按块合成，不会等整本书。</string>
+    <string name="tts_format">音频格式</string>
+    <string name="tts_format_hint">服务端用 ffmpeg 编码；Opus 32k 体积约为 PCM 的 1/12，播放前在本机解码回 PCM，不影响连续播放和变速。服务端无 ffmpeg 或旧 TTS 不支持该参数时请选“自动”。</string>
     <string name="tts_test">测试朗读</string>
     <string name="pull_models">拉取模型列表</string>
     <string name="pulling_models">拉取中…</string>

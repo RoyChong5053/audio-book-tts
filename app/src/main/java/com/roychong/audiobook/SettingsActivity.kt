@@ -21,6 +21,8 @@ import android.widget.AdapterView
 import org.json.JSONObject
 import com.roychong.audiobook.player.AudioPlayer
 import com.roychong.audiobook.player.PlaybackService
+import com.roychong.audiobook.tts.AudioDecode
+import com.roychong.audiobook.tts.AudioMeta
 import com.roychong.audiobook.tts.BookAudioStore
 import com.roychong.audiobook.tts.Http
 import com.roychong.audiobook.tts.TtsClient
@@ -52,6 +54,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var spTheme: Spinner
     private lateinit var spFont: Spinner
     private lateinit var spChunk: Spinner
+    private lateinit var spFormat: Spinner
     private lateinit var swAutoScroll: Switch
     private lateinit var tvTestStatus: TextView
     private lateinit var tvCache: TextView
@@ -90,6 +93,7 @@ class SettingsActivity : AppCompatActivity() {
         spTheme = findViewById(R.id.spTheme)
         spFont = findViewById(R.id.spFont)
         spChunk = findViewById(R.id.spChunk)
+        spFormat = findViewById(R.id.spFormat)
         swAutoScroll = findViewById(R.id.swAutoScroll)
         tvTestStatus = findViewById(R.id.tvTestStatus)
         tvCache = findViewById(R.id.tvCache)
@@ -100,6 +104,7 @@ class SettingsActivity : AppCompatActivity() {
             listOf(getString(R.string.font_serif), getString(R.string.font_sans)),
         )
         spChunk.adapter = ThemedSpinnerAdapter(ChunkPreset.entries.map { it.label })
+        spFormat.adapter = ThemedSpinnerAdapter(TtsFormat.entries.map { it.label })
         spProfile.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (renderingProfile) return
@@ -149,6 +154,7 @@ class SettingsActivity : AppCompatActivity() {
         spTheme.setSelection(ReaderTheme.entries.indexOf(settings.theme()).coerceAtLeast(0))
         spFont.setSelection(if (settings.serif()) 0 else 1)
         spChunk.setSelection(ChunkPreset.entries.indexOf(settings.chunkPreset()).coerceAtLeast(0))
+        spFormat.setSelection(TtsFormat.entries.indexOf(c.format).coerceAtLeast(0))
         etChunkChars.setText(settings.customChunkChars().toString())
         etPreloadMin.setText(settings.preloadMinutes().toString())
         swAutoScroll.isChecked = settings.autoScroll()
@@ -288,7 +294,7 @@ class SettingsActivity : AppCompatActivity() {
         tvTestStatus.text = getString(R.string.tts_testing)
         io.execute {
             val result = runCatching {
-                TtsClient.synthesize(
+                val audio = TtsClient.synthesize(
                     base = cfg.baseUrl,
                     key = cfg.apiKey,
                     model = cfg.model,
@@ -297,7 +303,15 @@ class SettingsActivity : AppCompatActivity() {
                     speed = cfg.speed,
                     readTimeoutMs = cfg.timeoutSec * 1000,
                     canceller = canceller,
+                    responseFormat = cfg.format.requestValue,
                 )
+                if (AudioMeta.isPcm(audio.contentType)) {
+                    audio
+                } else {
+                    // 压缩格式先解码成 PCM 再播，顺便验证解码链路。
+                    val d = AudioDecode.decodeToPcm(audio.bytes, cacheDir, audio.contentType)
+                    TtsClient.Audio("audio/pcm;rate=${d.sampleRate};channels=1", d.pcm)
+                }
             }
             main.post {
                 testCanceller = null
@@ -387,6 +401,9 @@ class SettingsActivity : AppCompatActivity() {
     private fun readTts(): TtsConfig {
         val speed = etSpeed.text.toString().toFloatOrNull()?.coerceIn(0.5f, 2.0f) ?: 1.0f
         val timeout = etTimeout.text.toString().toIntOrNull()?.coerceIn(15, 1800) ?: 120
+        val format = TtsFormat.entries[
+            spFormat.selectedItemPosition.coerceIn(0, TtsFormat.entries.size - 1)
+        ]
         return TtsConfig(
             baseUrl = etBase.text.toString().trim(),
             apiKey = etKey.text.toString().trim(),
@@ -394,6 +411,7 @@ class SettingsActivity : AppCompatActivity() {
             voice = etVoice.text.toString().trim(),
             speed = speed,
             timeoutSec = timeout,
+            format = format,
         )
     }
 
@@ -433,6 +451,7 @@ class SettingsActivity : AppCompatActivity() {
         spFont.setSelection(0)
         swAutoScroll.isChecked = true
         spChunk.setSelection(ChunkPreset.entries.indexOf(ChunkPreset.MEDIUM))
+        spFormat.setSelection(TtsFormat.entries.indexOf(TtsFormat.AUTO))
         etChunkChars.setText("2000")
         etPreloadMin.setText("5")
     }
@@ -445,6 +464,8 @@ class SettingsActivity : AppCompatActivity() {
         (spTheme.adapter as? ThemedSpinnerAdapter)?.notifyDataSetChanged()
         (spFont.adapter as? ThemedSpinnerAdapter)?.notifyDataSetChanged()
         (spChunk.adapter as? ThemedSpinnerAdapter)?.notifyDataSetChanged()
+        (spFormat.adapter as? ThemedSpinnerAdapter)?.notifyDataSetChanged()
+        spFormat.setPopupBackgroundDrawable(android.graphics.drawable.ColorDrawable(theme.panel))
         spProfile.setPopupBackgroundDrawable(android.graphics.drawable.ColorDrawable(theme.panel))
         spTheme.setPopupBackgroundDrawable(android.graphics.drawable.ColorDrawable(theme.panel))
         spFont.setPopupBackgroundDrawable(android.graphics.drawable.ColorDrawable(theme.panel))

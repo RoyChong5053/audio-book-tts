@@ -51,11 +51,13 @@ object TtsClient {
         speed: Float = 1.0f,
         readTimeoutMs: Int = Http.READ_TIMEOUT_MS,
         canceller: Canceller = Canceller(),
+        responseFormat: String = "",
     ): Audio {
         val out = java.io.ByteArrayOutputStream()
         val type = synthesizeStreaming(
             base, key, model, voice, text, speed, readTimeoutMs,
             canceller = canceller,
+            responseFormat = responseFormat,
             onBlock = { b, o, l -> out.write(b, o, l); true },
         )
         return Audio(type, out.toByteArray())
@@ -81,6 +83,7 @@ object TtsClient {
         speed: Float = 1.0f,
         readTimeoutMs: Int = Http.READ_TIMEOUT_MS,
         canceller: Canceller = Canceller(),
+        responseFormat: String = "",
         onHeader: (contentType: String) -> Unit = {},
         onBlock: (bytes: ByteArray, offset: Int, length: Int) -> Boolean,
     ): String {
@@ -94,7 +97,7 @@ object TtsClient {
         var attempt = 0
         while (true) {
             try {
-                return streamOnce(url, key, model, voice, text, speed, readTimeoutMs, canceller, onHeader) { b, o, l ->
+                return streamOnce(url, key, model, voice, text, speed, readTimeoutMs, canceller, responseFormat, onHeader) { b, o, l ->
                     val keep = onBlock(b, o, l)
                     if (keep) delivered += l
                     keep
@@ -116,6 +119,7 @@ object TtsClient {
         @Suppress("UNUSED_PARAMETER") speed: Float,
         readTimeoutMs: Int,
         canceller: Canceller,
+        responseFormat: String,
         onHeader: (String) -> Unit,
         onBlock: (ByteArray, Int, Int) -> Boolean,
     ): String {
@@ -128,6 +132,9 @@ object TtsClient {
                 .put("model", model)
                 .put("input", text)
             if (voice.isNotBlank()) payload.put("voice", voice)
+            // 不填 response_format 时服务端默认返回裸 PCM；填 opus 等可大幅省流量，
+            // 由 AudioDecode 解码回 PCM 后交给连续播放通道。
+            if (responseFormat.isNotBlank()) payload.put("response_format", responseFormat)
             // 不在请求里带 speed：audio.cpp / qwen3-tts 会直接 400（unsupported_parameter）。
             // 语速在本地播放端处理，见 AudioPlayer。
             conn.outputStream.use { it.write(payload.toString().toByteArray()) }

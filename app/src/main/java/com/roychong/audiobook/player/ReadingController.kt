@@ -14,6 +14,7 @@ import com.roychong.audiobook.book.BookStore
 import com.roychong.audiobook.book.Position
 import com.roychong.audiobook.book.SpeechChunk
 import com.roychong.audiobook.book.SpeechChunker
+import com.roychong.audiobook.tts.AudioDecode
 import com.roychong.audiobook.tts.AudioMeta
 import com.roychong.audiobook.tts.BookAudioStore
 import com.roychong.audiobook.tts.TtsClient
@@ -78,6 +79,18 @@ class ReadingController(context: Context) {
     private val watchdog = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "tts-watchdog").apply { isDaemon = true }
     }
+
+    /**
+     * 最近解码好的 PCM 块。预取线程解码一次拿到时长，播放线程取块时直接复用，
+     * 避免同一块解两遍（Opus 解码每块约 1~2 秒，主要是旧手机 MediaCodec 的包开销）。
+     */
+    private val decodedCache = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, BookAudioStore.Entry>(8, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, BookAudioStore.Entry>?,
+            ): Boolean = size > 16
+        }
+    )
 
     @Volatile private var book: Book? = null
     @Volatile private var chunks: List<SpeechChunk> = emptyList()
@@ -807,7 +820,7 @@ class ReadingController(context: Context) {
         val cfg = settings.tts()
         if (!cfg.configured) throw IllegalStateException("请先在设置里配置 TTS 服务")
         val key = audio.chunkKey(cfg.baseUrl, cfg.model, cfg.voice, text)
-        audio.get(s.bookId, key)?.let { return it }
+        audio.get(s.bookId, key)?.let { return playableEntry(key, it) }
         if (!isCurrent(s)) return null
         val out = TtsClient.synthesize(
             base = cfg.baseUrl,
@@ -818,33 +831,51 @@ class ReadingController(context: Context) {
             speed = cfg.speed,
             readTimeoutMs = timeoutFor(cfg.timeoutSec, text.length),
             canceller = canceller,
+            responseFormat = cfg.format.requestValue,
         )
         if (!isCurrent(s)) return null
-        val info = AudioMeta.inspect(out.contentType, out.bytes)
+        val rawInfo = AudioMeta.inspect(out.contentType, out.bytes)
+        // 先解码拿到真实时长/可播放 PCM，再落盘原始字节（保留压缩体积小的好处）。
+        val raw = BookAudioStore.Entry(out.contentType, out.bytes, rawInfo)
+        val playable = playableEntry(key, raw)
         audio.put(
             s.bookId, key, out.contentType, out.bytes,
             BookAudioStore.ChunkMeta(
                 contentType = out.contentType,
-                durationMs = info.durationMs,
-                sampleRate = info.sampleRate,
-                channels = info.channels,
-                bits = info.bits,
-                pcm = info.pcm,
+                durationMs = playable.info.durationMs,
+                sampleRate = playable.info.sampleRate,
+                channels = playable.info.channels,
+                bits = playable.info.bits,
+                pcm = rawInfo.pcm,
                 chapterIndex = chunk.chapterIndex,
                 indexInChapter = chunk.indexInChapter,
                 startChar = chunk.startChar,
                 endChar = chunk.endChar,
             ),
         )
-        return audio.get(s.bookId, key)
-            ?: BookAudioStore.Entry(out.contentType, out.bytes, info)
+        return playable
     }
 
     private fun getCached(s: Session, idx: Int, chunk: SpeechChunk): BookAudioStore.Entry? {
         val b = book ?: return null
         val cfg = settings.tts()
         val key = audio.chunkKey(cfg.baseUrl, cfg.model, cfg.voice, chunk.text(b).trim())
-        return audio.get(s.bookId, key)
+        val entry = audio.get(s.bookId, key) ?: return null
+        return playableEntry(key, entry)
+    }
+
+    /**
+     * 非 PCM 块（Opus / FLAC / MP3 / AAC）在播放前解码成 PCM16 单声道。
+     * 缓存仍保存服务端返回的压缩字节；这样既能省网络流量，也能省磁盘缓存。
+     */
+    private fun playableEntry(key: String, entry: BookAudioStore.Entry): BookAudioStore.Entry {
+        if (entry.info.pcm) return entry
+        decodedCache[key]?.let { return it }
+        val d = AudioDecode.decodeToPcm(entry.bytes, app.cacheDir, entry.contentType)
+        val ct = "audio/pcm;rate=${d.sampleRate};channels=1"
+        val decoded = BookAudioStore.Entry(ct, d.pcm, AudioMeta.inspect(ct, d.pcm))
+        decodedCache[key] = decoded
+        return decoded
     }
 
     private fun ensureSpeaker(s: Session, entry: BookAudioStore.Entry) {
